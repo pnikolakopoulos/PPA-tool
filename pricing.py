@@ -9,6 +9,10 @@ The model produces two independent bounds:
 * Offtaker Ceiling - the solar capture price (production-weighted average of
   hourly market prices) minus the offtaker's required discount.
 
+A negative/zero-price settlement clause decides which solar hours are settled.
+Non-settled (curtailed) hours reduce the volume the Floor is spread over and
+are excluded from the capture price behind the Ceiling.
+
 A deal is viable when Floor <= Ceiling; the gap between them is the
 negotiation range.
 
@@ -25,7 +29,7 @@ import pandas as pd
 
 HOURS_PER_YEAR = 8760
 DATA_DIR = Path(__file__).parent / "data"
-PRICES_CSV = DATA_DIR / "gr_dam_prices_2024.csv"
+AVAILABLE_YEARS = (2023, 2024, 2025)
 SOLAR_CSV = DATA_DIR / "gr_solar_profile.csv"
 
 
@@ -153,9 +157,35 @@ def _load_utc_series(path: Path, column: str) -> pd.Series:
     return df[column].sort_index()
 
 
-def load_prices_csv(path: Path = PRICES_CSV) -> pd.Series:
-    """Hourly day-ahead prices (€/MWh), UTC-indexed."""
-    return _load_utc_series(path, "price_eur_mwh")
+def prices_csv_path(year: int) -> Path:
+    return DATA_DIR / f"gr_dam_prices_{year}.csv"
+
+
+def load_prices_csv(year: int = 2025) -> pd.Series:
+    """Hourly Greek day-ahead prices (€/MWh) for `year`, UTC-indexed."""
+    return _load_utc_series(prices_csv_path(year), "price_eur_mwh")
+
+
+def to_hourly_year(prices: pd.Series, year: int) -> pd.Series:
+    """Clip to one calendar year (UTC) and resample to hourly means.
+
+    Handles the move from 60-min to 15-min MTU (Oct 2025) transparently.
+    """
+    prices = prices.tz_convert("UTC")
+    start = pd.Timestamp(f"{year}-01-01", tz="UTC")
+    end = pd.Timestamp(f"{year + 1}-01-01", tz="UTC")
+    prices = prices[(prices.index >= start) & (prices.index < end)]
+    return prices.resample("h").mean().rename("price_eur_mwh")
+
+
+def fetch_entsoe_prices(year: int, token: str) -> pd.Series:
+    """Download a full year of GR day-ahead prices from ENTSO-E as an hourly UTC series."""
+    from entsoe import EntsoePandasClient
+
+    start = pd.Timestamp(f"{year}-01-01", tz="UTC")
+    end = pd.Timestamp(f"{year + 1}-01-01", tz="UTC")
+    raw = EntsoePandasClient(api_key=token).query_day_ahead_prices("GR", start=start, end=end)
+    return to_hourly_year(raw, year)
 
 
 def load_solar_profile(path: Path = SOLAR_CSV) -> pd.Series:
@@ -200,29 +230,110 @@ def scale_to_baseload(prices: pd.Series, target_baseload: float) -> pd.Series:
     return prices * (target_baseload / mean)
 
 
+# ─── Negative / zero-price settlement clauses ───────────────────────────────
+
+CLAUSES = {
+    "full_pap": "Full Pay-as-Produced",
+    "zero_non_settlement": "Non-settlement when DAM ≤ €0/MWh",
+    "consecutive_hours": "Consecutive hours ≤ €0/MWh",
+}
+
+
+@dataclass(frozen=True)
+class Settlement:
+    """Outcome of applying a settlement clause to one year of aligned hourly data."""
+
+    zero_or_negative_hours: int     # hours with DAM <= 0
+    negative_hours: int             # hours with DAM < 0
+    curtailed_share: float          # share of annual solar generation not settled
+    curtailed_mwh: float            # per year, on the P50 volume
+    settled_volume_mwh: float       # effective P50 annual volume
+    settled_capture_price: float    # generation-weighted price over settled hours
+
+
+def non_settled_hours(prices: pd.Series, clause: str, min_consecutive: int = 3) -> pd.Series:
+    """Boolean mask of hours that are not settled under `clause`."""
+    non_positive = prices <= 0
+    if clause == "full_pap":
+        return pd.Series(False, index=prices.index)
+    if clause == "zero_non_settlement":
+        return non_positive
+    if clause == "consecutive_hours":
+        if min_consecutive < 1:
+            raise ValueError("min_consecutive must be >= 1")
+        run_id = (non_positive != non_positive.shift()).cumsum()
+        run_length = non_positive.groupby(run_id).transform("sum")
+        return non_positive & (run_length >= min_consecutive)
+    raise ValueError(f"unknown clause {clause!r}; expected one of {list(CLAUSES)}")
+
+
+def apply_settlement_clause(
+    prices: pd.Series,
+    profile: pd.Series,
+    annual_volume_mwh: float,
+    clause: str = "full_pap",
+    min_consecutive: int = 3,
+) -> Settlement:
+    """Apply a negative/zero-price clause to aligned hourly prices and solar profile."""
+    if not prices.index.equals(profile.index):
+        raise ValueError("prices and profile must be aligned on the same timestamps")
+    curtailed = non_settled_hours(prices.sort_index(), clause, min_consecutive).reindex(prices.index)
+    generation = profile.clip(lower=0.0)
+    total = generation.sum()
+    if total <= 0:
+        raise ValueError("generation profile has no production")
+    share = float(generation[curtailed].sum() / total)
+    settled = generation.where(~curtailed, 0.0)
+    settled_capture = (
+        float((prices * settled).sum() / settled.sum()) if settled.sum() > 0 else float("nan")
+    )
+    return Settlement(
+        zero_or_negative_hours=int((prices <= 0).sum()),
+        negative_hours=int((prices < 0).sum()),
+        curtailed_share=share,
+        curtailed_mwh=annual_volume_mwh * share,
+        settled_volume_mwh=annual_volume_mwh * (1.0 - share),
+        settled_capture_price=settled_capture,
+    )
+
+
 # ─── Combined evaluation ─────────────────────────────────────────────────────
+
+def _floor_or_inf(inputs: ProjectInputs, volume_mwh: float) -> float:
+    return floor_for(inputs, volume_mwh) if volume_mwh > 0 else float("inf")
+
 
 def evaluate(
     inputs: ProjectInputs,
     prices: pd.Series,
     profile: pd.Series,
     offtaker_discount: float,
+    clause: str = "full_pap",
+    min_consecutive: int = 3,
 ) -> dict:
     """Compute both bounds and the negotiation range. `profile` is aligned to `prices`."""
-    floor_p50 = floor_for(inputs, inputs.p50_volume_mwh)
-    floor_p90 = floor_for(inputs, inputs.p90_volume_mwh)
-    capture = capture_price(prices, profile)
+    st = apply_settlement_clause(prices, profile, inputs.p50_volume_mwh, clause, min_consecutive)
+    p50_volume = st.settled_volume_mwh
+    p90_volume = p50_volume * inputs.p90_ratio
+    floor_p50 = _floor_or_inf(inputs, p50_volume)
+    floor_p90 = _floor_or_inf(inputs, p90_volume)
     baseload = float(prices.mean())
-    ceiling = offtaker_ceiling(capture, offtaker_discount)
+    ceiling = offtaker_ceiling(st.settled_capture_price, offtaker_discount)
     return {
         "baseload_price": baseload,
-        "capture_price": capture,
-        "capture_rate": capture / baseload if baseload else float("nan"),
+        "capture_price_full": capture_price(prices, profile),
+        "capture_price": st.settled_capture_price,
+        "capture_rate": st.settled_capture_price / baseload if baseload else float("nan"),
         "offtaker_ceiling": ceiling,
         "developer_floor_p50": floor_p50,
         "developer_floor_p90": floor_p90,
-        "p50_volume_mwh": inputs.p50_volume_mwh,
-        "p90_volume_mwh": inputs.p90_volume_mwh,
+        "gross_volume_mwh": inputs.p50_volume_mwh,
+        "p50_volume_mwh": p50_volume,
+        "p90_volume_mwh": p90_volume,
+        "zero_or_negative_hours": st.zero_or_negative_hours,
+        "negative_hours": st.negative_hours,
+        "curtailed_share": st.curtailed_share,
+        "curtailed_mwh": st.curtailed_mwh,
         "range_p50_eur": ceiling - floor_p50,
         "range_p90_eur": ceiling - floor_p90,
         "deal_p50": floor_p50 <= ceiling,
@@ -246,26 +357,29 @@ def sensitivity(
     prices: pd.Series,
     profile: pd.Series,
     offtaker_discount: float,
+    clause: str = "full_pap",
+    min_consecutive: int = 3,
     changes: tuple[float, ...] = (-0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3),
 ) -> pd.DataFrame:
     """Deterministic one-at-a-time sensitivity on the actual dataset.
 
     Each parameter is moved by a relative change; returns floor, ceiling and
-    range (ceiling - P50 floor) for each case.
+    range (ceiling - P50 floor) for each case. A uniform positive price scaling
+    leaves the sign of every hour unchanged, so the curtailed hours are fixed
+    and the settled capture price scales linearly.
     """
-    base_capture = capture_price(prices, profile)
+    base = apply_settlement_clause(prices, profile, inputs.p50_volume_mwh, clause, min_consecutive)
     rows = []
     for param, label in SENSITIVITY_PARAMS.items():
         for change in changes:
             factor = 1.0 + change
             if param == "price_level":
-                # Capture price is linear in a uniform price scaling.
-                capture = base_capture * factor
+                capture = base.settled_capture_price * factor
                 case = inputs
             else:
-                capture = base_capture
+                capture = base.settled_capture_price
                 case = replace(inputs, **{param: getattr(inputs, param) * factor})
-            floor = floor_for(case, case.p50_volume_mwh)
+            floor = _floor_or_inf(case, case.p50_volume_mwh * (1.0 - base.curtailed_share))
             ceiling = offtaker_ceiling(capture, offtaker_discount)
             rows.append({
                 "parameter": label,

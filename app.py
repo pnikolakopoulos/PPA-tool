@@ -28,49 +28,49 @@ def _entsoe_token() -> str | None:
         return os.environ.get("ENTSO_E_TOKEN")
 
 
-def _fetch_entsoe(token: str) -> pd.Series | None:
-    """Live 2024 GR day-ahead prices (UTC, hourly), or None on any failure."""
-    try:
-        from entsoe import EntsoePandasClient
-
-        start, end = pd.Timestamp("2024-01-01", tz="UTC"), pd.Timestamp("2025-01-01", tz="UTC")
-        prices = EntsoePandasClient(api_key=token).query_day_ahead_prices("GR", start=start, end=end)
-        prices = prices.tz_convert("UTC")
-        prices = prices[(prices.index >= start) & (prices.index < end)].resample("1h").mean().dropna()
-        return prices.rename("price_eur_mwh") if len(prices) >= 8700 else None
-    except Exception:
-        return None
-
-
-@st.cache_data(show_spinner="Loading 2024 Greek day-ahead prices…")
-def load_market_data() -> tuple[pd.Series, pd.Series, str]:
-    """Prices (live ENTSO-E if a token is set, else local CSV) plus the aligned solar profile."""
-    token = _entsoe_token()
-    prices = _fetch_entsoe(token) if token else None
-    if prices is not None:
-        source = "ENTSO-E API (live)"
-    else:
-        prices = pricing.load_prices_csv()
-        source = "Local CSV (ENTSO-E 2024 snapshot)" + (" — live fetch failed" if token else "")
+@st.cache_data(show_spinner="Loading Greek day-ahead prices…")
+def load_market_data(year: int, live: bool) -> tuple[pd.Series, pd.Series, str]:
+    """Local CSV by default; live ENTSO-E when requested, falling back to the CSV."""
+    source = f"Local CSV (ENTSO-E {year} snapshot)"
+    prices = None
+    if live:
+        token = _entsoe_token()
+        try:
+            fetched = pricing.fetch_entsoe_prices(year, token) if token else None
+            if fetched is not None and len(fetched) >= 8700 and not fetched.isna().any():
+                prices, source = fetched, f"ENTSO-E API (live, {year})"
+        except Exception:
+            pass
+        if prices is None:
+            source += " — live fetch unavailable"
+    if prices is None:
+        prices = pricing.load_prices_csv(year)
     profile = pricing.align_profile_to_prices(pricing.load_solar_profile(), prices.index)
     return prices, profile, source
 
 
 @st.cache_data
 def run_sensitivity(
-    inputs_dict: dict, prices: pd.Series, profile: pd.Series, discount: float
+    inputs_dict: dict, prices: pd.Series, profile: pd.Series, discount: float,
+    clause: str, min_consecutive: int,
 ) -> pd.DataFrame:
     """Cached so it runs once per distinct input set, not on every rerun."""
-    return pricing.sensitivity(pricing.ProjectInputs(**inputs_dict), prices, profile, discount)
-
-
-raw_prices, profile, price_source = load_market_data()
-real_baseload = float(raw_prices.mean())
+    return pricing.sensitivity(
+        pricing.ProjectInputs(**inputs_dict), prices, profile, discount, clause, min_consecutive
+    )
 
 
 # ─── Sidebar inputs ──────────────────────────────────────────────────────────
 
 sb = st.sidebar
+sb.header("Market data")
+year = sb.selectbox("Market year", pricing.AVAILABLE_YEARS,
+                    index=pricing.AVAILABLE_YEARS.index(2025))
+live = sb.checkbox("Fetch live from ENTSO-E", value=False,
+                   help="Needs ENTSO_E_TOKEN; falls back to the local CSV on failure.")
+raw_prices, profile, price_source = load_market_data(year, live)
+real_baseload = float(raw_prices.mean())
+
 sb.header("Project")
 capacity_mw = sb.number_input("Installed capacity (MWp)", 1.0, 500.0, 50.0, step=1.0)
 capacity_factor = sb.slider("Capacity factor P50 (%)", 10.0, 30.0, 18.0, step=0.5)
@@ -88,9 +88,17 @@ opex_escalation = sb.slider("OPEX escalation (%/year)", 0.0, 5.0, 2.0, step=0.25
 sb.header("Offtaker / market")
 baseload = sb.number_input(
     "Baseload price level (€/MWh)", 20.0, 300.0, round(real_baseload, 2), step=1.0,
-    help="Scales the 2024 hourly curve to this average, keeping its hourly shape.",
+    key=f"baseload_{year}",
+    help=f"Scales the {year} hourly curve to this average, keeping its hourly shape.",
 )
 offtaker_discount = sb.slider("Offtaker discount to capture price (%)", 0.0, 30.0, 10.0, step=0.5)
+
+sb.header("Negative / zero-price clause")
+clause = sb.selectbox("Settlement clause", list(pricing.CLAUSES),
+                      format_func=pricing.CLAUSES.get)
+min_consecutive = 3
+if clause == "consecutive_hours":
+    min_consecutive = sb.slider("Minimum consecutive hours (N)", 1, 12, 3)
 
 inputs = pricing.ProjectInputs(
     capacity_mw=capacity_mw,
@@ -106,12 +114,13 @@ inputs = pricing.ProjectInputs(
 )
 discount = offtaker_discount / 100
 prices = pricing.scale_to_baseload(raw_prices, baseload)
-res = pricing.evaluate(inputs, prices, profile, discount)
+res = pricing.evaluate(inputs, prices, profile, discount, clause, min_consecutive)
+clause_label = pricing.CLAUSES[clause] + (f" (N = {min_consecutive})" if clause == "consecutive_hours" else "")
 
 
 # ─── Results ─────────────────────────────────────────────────────────────────
 
-st.subheader("Negotiation range (year-1 strike, €/MWh)")
+st.subheader(f"Negotiation range — {year} market, {clause_label}")
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("Developer Floor — P50", f"€{res['developer_floor_p50']:.2f}")
 c2.metric("Developer Floor — P90", f"€{res['developer_floor_p90']:.2f}")
@@ -133,6 +142,13 @@ else:
         f"✅ Viable range: €{res['developer_floor_p50']:.2f} (P50 floor) – "
         f"€{res['offtaker_ceiling']:.2f} (ceiling). P90 floor €{res['developer_floor_p90']:.2f}."
     )
+
+st.markdown("##### Zero / negative prices")
+n1, n2, n3, n4 = st.columns(4)
+n1.metric("Hours with DAM ≤ €0", f"{res['zero_or_negative_hours']:,}")
+n2.metric("Hours with DAM < €0", f"{res['negative_hours']:,}")
+n3.metric("Curtailed solar volume", f"{res['curtailed_share']:.2%}")
+n4.metric("Curtailed MWh / year (P50)", f"{res['curtailed_mwh']:,.0f}")
 
 fig_range = go.Figure()
 for name, value, color in [
@@ -157,22 +173,32 @@ st.plotly_chart(fig_range, width="stretch")
 col_a, col_b = st.columns(2)
 summary = pd.DataFrame({
     "Item": [
-        "Baseload price", "Solar capture price", "Capture rate",
-        "Offtaker discount", "Offtaker Ceiling",
-        "P50 volume (year 1)", "P90 volume (year 1)",
+        "Market year", "Settlement clause",
+        "Baseload price", "Solar capture price (all hours)", "Solar capture price (settled)",
+        "Capture rate (settled)", "Offtaker discount", "Offtaker Ceiling",
+        "Hours with DAM ≤ €0", "Hours with DAM < €0", "Curtailed solar volume",
+        "Gross P50 volume (year 1)", "Settled P50 volume (year 1)", "Settled P90 volume (year 1)",
         "Developer Floor P50", "Developer Floor P90",
     ],
     "Value": [
-        f"€{res['baseload_price']:.2f}/MWh", f"€{res['capture_price']:.2f}/MWh",
+        str(year), clause_label,
+        f"€{res['baseload_price']:.2f}/MWh", f"€{res['capture_price_full']:.2f}/MWh",
+        f"€{res['capture_price']:.2f}/MWh",
         f"{res['capture_rate']:.1%}", f"{offtaker_discount:.1f}%",
         f"€{res['offtaker_ceiling']:.2f}/MWh",
+        f"{res['zero_or_negative_hours']:,}", f"{res['negative_hours']:,}",
+        f"{res['curtailed_share']:.2%} ({res['curtailed_mwh']:,.0f} MWh)",
+        f"{res['gross_volume_mwh']:,.0f} MWh",
         f"{res['p50_volume_mwh']:,.0f} MWh", f"{res['p90_volume_mwh']:,.0f} MWh",
         f"€{res['developer_floor_p50']:.2f}/MWh", f"€{res['developer_floor_p90']:.2f}/MWh",
     ],
 })
 col_a.dataframe(summary, hide_index=True, width="stretch")
 
-monthly = pd.DataFrame({"price": prices, "gen": profile}).tz_convert("Europe/Athens")
+settled_gen = profile.where(
+    ~pricing.non_settled_hours(prices, clause, min_consecutive), 0.0
+)
+monthly = pd.DataFrame({"price": prices, "gen": settled_gen}).tz_convert("Europe/Athens")
 monthly = monthly.assign(w=monthly.price * monthly.gen).groupby(monthly.index.month)
 monthly_df = pd.DataFrame({
     "Baseload": monthly.price.mean(),
@@ -180,7 +206,7 @@ monthly_df = pd.DataFrame({
 })
 fig_m = go.Figure()
 fig_m.add_bar(x=monthly_df.index, y=monthly_df["Baseload"], name="Baseload", marker_color="#94a3b8")
-fig_m.add_bar(x=monthly_df.index, y=monthly_df["Capture"], name="Solar capture", marker_color="#f59e0b")
+fig_m.add_bar(x=monthly_df.index, y=monthly_df["Capture"], name="Solar capture (settled)", marker_color="#f59e0b")
 fig_m.update_layout(height=300, barmode="group", xaxis_title="Month", yaxis_title="€/MWh",
                     margin=dict(t=20), xaxis=dict(tickmode="linear"))
 col_b.plotly_chart(fig_m, width="stretch")
@@ -193,7 +219,7 @@ st.caption(
 st.download_button(
     "⬇️ Download results (CSV)",
     data=summary.to_csv(index=False).encode(),
-    file_name="ppa_results.csv",
+    file_name=f"ppa_results_{year}_{clause}.csv",
     mime="text/csv",
 )
 
@@ -201,7 +227,7 @@ st.download_button(
 # ─── Sensitivity ─────────────────────────────────────────────────────────────
 
 st.subheader("Sensitivity — negotiation range (Ceiling − P50 Floor)")
-sens = run_sensitivity(asdict(inputs), prices, profile, discount)
+sens = run_sensitivity(asdict(inputs), prices, profile, discount, clause, min_consecutive)
 
 s1, s2 = st.columns(2)
 fig_line = go.Figure()
